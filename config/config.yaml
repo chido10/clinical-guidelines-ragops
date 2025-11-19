@@ -1,0 +1,44 @@
+app:
+  project_name: clinical-guidelines-ragops
+  environment: dev
+
+data:
+  raw_dir: data/raw
+  processed_dir: data/processed
+  eval_dir: data/eval
+  collections:
+    diabetes: data/raw/diabetes
+    cvd: data/raw/cvd
+    infection_control: data/raw/infection_control
+    gcp: data/raw/gcp
+
+models:
+  llm:
+    provider: openai
+    model_name_env: OPENAI_MODEL_NAME
+  embedding:
+    provider: openai
+    model_name_env: OPENAI_EMBEDDING_MODEL
+
+chunking:
+  # These read from environment variables defined in .env
+  chunk_size_env: CHUNK_SIZE
+  chunk_overlap_env: CHUNK_OVERLAP
+
+retrieval:
+  # Top-K comes from env so it’s easy to tweak without code changes
+  top_k_env: TOP_K
+  vector_store: faiss
+  index_path: data/processed/faiss_index
+
+eval:
+  dataset_dir: data/eval
+  ragas:
+    enabled: true
+
+observability:
+  langfuse:
+    enabled: true
+    public_key_env: LANGFUSE_PUBLIC_KEY
+    secret_key_env: LANGFUSE_SECRET_KEY
+    host_env: LANGFUSE_HOST
