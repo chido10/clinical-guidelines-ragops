@@ -716,3 +716,656 @@ This gives me:
 
 ![Inspect extracted docs and chunks – Phase 1 Step 1.4](docs/images/phase1-step1-4-inspect-chunks.png)
 
+
+### Phase 1 – Summary
+
+By the end of Phase 1 I have:
+
+- Downloaded a small but clinically meaningful set of guideline PDFs covering
+  diabetes (NICE NG28), cardiovascular disease/lipids (NICE NG238), infection
+  prevention and control (NHS NIPCM) and Good Clinical Practice (ICH E6(R2)).
+- Implemented a basic ingestion step (`src/pipeline/ingestion.py`) that can
+  convert PDFs into plain text files under `data/processed/<topic>/` for simple
+  debugging and inspection.
+- Built a structured extractor (`src/ingestion.py`) that captures page-level
+  text and metadata into `data/processed/extracted_documents.json`.
+- Implemented a chunking step (`src/chunking.py`) using
+  `RecursiveCharacterTextSplitter` to create overlapping chunks and saved them
+  to `data/processed/chunks.parquet` ready for vector indexing.
+- Added an inspection script (`scripts/inspect_chunks.py`) to sanity-check both
+  the extracted documents and the chunk distribution across topics and
+  guidelines.
+- Recorded the ingestion and chunking pipeline with screenshots of the download
+  process, processed data tree, structured extraction, chunking run and sanity
+  checks so the whole Phase 1 flow is transparent and reproducible.
+
+![Clean git status – Phase 1 Step 1.5](docs/images/phase1-step1-5-phase1-clean-git-status.png)
+
+
+## Phase 2 – Vector Store & Retrieval
+
+### Step 2.1 – Build FAISS Vector Store from Chunks
+
+With the chunks prepared in `data/processed/chunks.parquet`, I created a script to
+build a FAISS vector store using OpenAI embeddings and save it under
+`data/processed/faiss_index`.
+
+Script: `src/vectorstore.py`:
+
+```python
+from pathlib import Path
+import os
+
+import pandas as pd
+from dotenv import load_dotenv
+from langchain_openai import OpenAIEmbeddings
+from langchain_community.vectorstores import FAISS
+
+
+def main() -> None:
+    load_dotenv()
+
+    chunks_path = Path("data/processed/chunks.parquet")
+    if not chunks_path.exists():
+        raise FileNotFoundError(
+            f"{chunks_path} not found. Run: python -m src.chunking first."
+        )
+
+    df = pd.read_parquet(chunks_path)
+
+    texts = df["text"].tolist()
+    metadatas = df[
+        ["doc_id", "topic", "source", "page_number", "chunk_index"]
+    ].to_dict(orient="records")
+
+    embedding_model_name = os.getenv("OPENAI_EMBEDDING_MODEL")
+    if not embedding_model_name:
+        raise RuntimeError("OPENAI_EMBEDDING_MODEL is not set in the environment.")
+
+    print(f"Using embedding model: {embedding_model_name}")
+    print(f"Number of chunks to index: {len(texts)}")
+
+    embeddings = OpenAIEmbeddings(model=embedding_model_name)
+
+    print("Building FAISS index...")
+    vectorstore = FAISS.from_texts(
+        texts=texts,
+        embedding=embeddings,
+        metadatas=metadatas,
+    )
+
+    index_path = Path("data/processed/faiss_index")
+    index_path.mkdir(parents=True, exist_ok=True)
+
+    vectorstore.save_local(str(index_path))
+
+    print(f"✓ Built FAISS index with {len(texts)} chunks")
+    print(f"✓ Saved FAISS index to {index_path}")
+
+
+if __name__ == "__main__":
+    main()
+```
+
+Command I ran:
+
+```bash
+python -m src.vectorstore
+```
+
+This reads all chunks from `data/processed/chunks.parquet`, embeds them using the
+OpenAI embedding model specified in `OPENAI_EMBEDDING_MODEL`, and stores both the
+FAISS index and accompanying metadata files under `data/processed/faiss_index`.
+
+Screenshots captured for this step:
+
+- `phase2-step2-1-build-faiss-index.png` – shows the console output from
+  `python -m src.vectorstore` including the total number of chunks and confirmation
+  of the saved index. When running python -m src.vectorstore.
+  
+  The Warning: model not found. Using cl100k_base encoding. This is just the tokenizer falling back to cl100k_base for text-embedding-3-small. FAISS index still built successfully (664 chunks). 
+
+- `phase2-step2-1-faiss-index-tree.png` – shows the `tree data\processed\faiss_index /F`
+  structure with the underlying FAISS files.
+
+![Build FAISS index – Phase 2 Step 2.1](docs/images/phase2-step2-1-build-faiss-index.png)
+
+![FAISS index files – Phase 2 Step 2.1](docs/images/phase2-step2-1-faiss-index-tree.png)
+
+
+### Step 2.2 – Load FAISS Index and Run Test Retrieval Queries
+
+To verify that the FAISS index works as expected, I added a small smoke-test
+script that loads the index and runs a few fixed clinical queries against it,
+printing the top results with metadata and text snippets.
+
+Script: `scripts/test_retrieval.py`:
+
+```python
+from pathlib import Path
+import os
+
+from dotenv import load_dotenv
+from langchain_openai import OpenAIEmbeddings
+from langchain_community.vectorstores import FAISS
+
+
+def load_vectorstore():
+    load_dotenv()
+
+    embedding_model_name = os.getenv("OPENAI_EMBEDDING_MODEL")
+    if not embedding_model_name:
+        raise RuntimeError("OPENAI_EMBEDDING_MODEL is not set in the environment.")
+
+    print(f"Using embedding model: {embedding_model_name}")
+
+    embeddings = OpenAIEmbeddings(model=embedding_model_name)
+
+    index_path = Path("data/processed/faiss_index")
+    if not index_path.exists():
+        raise FileNotFoundError(
+            f"{index_path} not found. Run: python -m src.vectorstore first."
+        )
+
+    print(f"Loading FAISS index from: {index_path}")
+    vectorstore = FAISS.load_local(
+        str(index_path),
+        embeddings,
+    )
+
+    return vectorstore
+
+
+def run_test_queries(vectorstore):
+    queries = [
+        "What is the recommended HbA1c target for most adults with type 2 diabetes?",
+        "How should cardiovascular risk be assessed and managed?",
+        "What are key infection prevention and control principles?",
+        "What is the purpose of Good Clinical Practice (GCP)?",
+    ]
+
+    for q in queries:
+        print("\n" + "=" * 80)
+        print(f"Query: {q}")
+        print("-" * 80)
+
+        results = vectorstore.similarity_search(q, k=3)
+        for i, doc in enumerate(results, start=1):
+            meta = doc.metadata
+            snippet = doc.page_content[:400].replace("\n", " ")
+            print(
+                f"[{i}] doc_id={meta.get('doc_id')}, "
+                f"topic={meta.get('topic')}, "
+                f"page={meta.get('page_number')}, "
+                f"chunk_index={meta.get('chunk_index')}"
+            )
+            print(f"    {snippet}")
+            print()
+
+
+def main():
+    vs = load_vectorstore()
+    run_test_queries(vs)
+
+
+if __name__ == "__main__":
+    main()
+```
+
+Command I ran:
+
+```bash
+python -m scripts.test_retrieval
+```
+
+This confirms that:
+
+- Diabetes-style questions retrieve chunks from the diabetes guideline (NICE NG28).
+- Cardiovascular questions retrieve chunks from the CVD/lipid guideline (NICE NG238).
+- Infection prevention questions hit the NIPCM guideline.
+- GCP questions hit the ICH E6(R2) guideline.
+
+![Test retrieval against FAISS index – Phase 2 Step 2.2](docs/images/phase2-step2-2-test-retrieval.png)
+
+
+### Step 2.3 – GuidelineRetriever Helper Class
+
+To make retrieval reusable across the project, I wrapped FAISS loading and
+similarity search in a `GuidelineRetriever` class under `src/pipeline/retriever.py`.
+
+This class:
+
+- Loads the FAISS index from `data/processed/faiss_index`.
+- Constructs an `OpenAIEmbeddings` instance from `OPENAI_EMBEDDING_MODEL`.
+- Exposes simple methods to retrieve top-k chunks or (chunk, score) pairs.
+
+```python
+from pathlib import Path
+from typing import List, Tuple
+
+from dotenv import load_dotenv
+from langchain_openai import OpenAIEmbeddings
+from langchain_community.vectorstores import FAISS
+from langchain.schema import Document
+import os
+
+
+load_dotenv()
+
+
+class GuidelineRetriever:
+    """Retrieves relevant chunks from the FAISS clinical guideline index."""
+
+    def __init__(self, index_path: str = "data/processed/faiss_index"):
+        self.index_path = Path(index_path)
+
+        if not self.index_path.exists():
+            raise FileNotFoundError(
+                f"{self.index_path} not found. "
+                "Make sure you've built the FAISS index first "
+                "with: python -m src.vectorstore"
+            )
+
+        embedding_model_name = os.getenv("OPENAI_EMBEDDING_MODEL")
+        if not embedding_model_name:
+            raise RuntimeError(
+                "OPENAI_EMBEDDING_MODEL is not set. "
+                "Check your .env and environment loading."
+            )
+
+        print(f"Using embedding model for retrieval: {embedding_model_name}")
+        self.embeddings = OpenAIEmbeddings(model=embedding_model_name)
+
+        print(f"Loading FAISS index from: {self.index_path}")
+        self.vectorstore = FAISS.load_local(
+            str(self.index_path),
+            self.embeddings,
+        )
+
+    def retrieve(self, query: str, k: int = 3) -> List[Document]:
+        """Return top-k matching documents for a query."""
+        return self.vectorstore.similarity_search(query, k=k)
+
+    def retrieve_with_scores(self, query: str, k: int = 3) -> List[Tuple[Document, float]]:
+        """Return (document, score) pairs for a query."""
+        return self.vectorstore.similarity_search_with_score(query, k=k)
+```
+
+I also added a small manual test script at `tests/manual_test_retriever.py`:
+
+```python
+from src.pipeline.retriever import GuidelineRetriever
+
+
+def main():
+    retriever = GuidelineRetriever()
+
+    queries = [
+        "What is the target HbA1c for adults with type 2 diabetes?",
+        "How should cardiovascular risk be assessed and managed?",
+        "What are hand hygiene guidelines?",
+        "What is the purpose of Good Clinical Practice?",
+    ]
+
+    for q in queries:
+        print("\n" + "=" * 80)
+        print(f"Query: {q}")
+        print("-" * 80)
+
+        docs = retriever.retrieve(q, k=3)
+
+        for i, doc in enumerate(docs, start=1):
+            meta = doc.metadata
+            snippet = doc.page_content[:300].replace("\n", " ")
+            print(
+                f"[{i}] source={meta.get('source')} "
+                f"doc_id={meta.get('doc_id')} "
+                f"topic={meta.get('topic')} "
+                f"page={meta.get('page_number')} "
+                f"chunk_index={meta.get('chunk_index')}"
+            )
+            print(f"    {snippet}")
+            print()
+    
+
+if __name__ == "__main__":
+    main()
+```
+
+Command I ran to test it:
+
+```bash
+python -m tests.manual_test_retriever
+```
+
+![Manual retriever test – Phase 2 Step 2.3](docs/images/phase2-step2-3-manual-test-retriever.png)
+
+![Manual retriever test – Phase 2 Step 2.3](docs/images/phase2-step2-3-manual-test-retriever_a.png)
+
+
+## Phase 3 – RAG Pipeline
+
+### Step 3.1 – ClinicalRAGPipeline (Retriever + LLM)
+
+With the FAISS index and retriever working, I created a `ClinicalRAGPipeline`
+class that wires the retriever together with an OpenAI chat model to generate
+grounded answers from the guideline chunks.
+
+The pipeline:
+
+- Uses `GuidelineRetriever` to fetch top-k relevant chunks.
+- Builds a chat-style prompt with a system message that enforces grounding.
+- Calls the OpenAI chat model specified by `OPENAI_MODEL_NAME`.
+- Returns the answer text, source metadata and simple timing metrics.
+
+`src/pipeline/rag_pipeline.py`:
+
+```python
+from __future__ import annotations
+
+import os
+import time
+from typing import Any, Dict, List
+
+from dotenv import load_dotenv
+from langchain_openai import ChatOpenAI
+
+from src.pipeline.retriever import GuidelineRetriever
+
+
+load_dotenv()
+
+
+class ClinicalRAGPipeline:
+    """
+    Simple clinical RAG pipeline for guidelines.
+
+    - Uses GuidelineRetriever (FAISS + OpenAI embeddings) to get top-k chunks.
+    - Uses an OpenAI chat model to generate an answer grounded in those chunks.
+    - Returns answer text, source metadata and basic latency info.
+    """
+
+    def __init__(self, k: int = 3):
+        self.k = k
+
+        model_name = os.getenv("OPENAI_MODEL_NAME")
+        if not model_name:
+            raise RuntimeError(
+                "OPENAI_MODEL_NAME is not set. Check your .env configuration."
+            )
+
+        # Deterministic+grounded answers → temperature 0
+        self.llm = ChatOpenAI(
+            model=model_name,
+            temperature=0.0,
+        )
+
+        # Reuse the FAISS-backed retriever
+        self.retriever = GuidelineRetriever()
+
+    def _build_prompt(self, question: str, contexts: List[str]) -> List[Dict[str, str]]:
+        """
+        Build a chat-style prompt with a system message and user message.
+        """
+        context_block = "\n\n---\n\n".join(contexts)
+
+        system_msg = (
+            "You are a clinical assistant helping clinicians understand official "
+            "guidelines (NICE, NHS, ICH GCP). "
+            "Answer the user's question using ONLY the information in the provided "
+            "CONTEXT. Do not invent new recommendations.\n\n"
+            "If the answer is not clearly supported by the context, say "
+            "\"I don't know based on these guidelines\"."
+        )
+
+        user_msg = (
+            f"QUESTION:\n{question}\n\n"
+            f"CONTEXT:\n{context_block}\n\n"
+            "INSTRUCTIONS:\n"
+            "- Give a concise, clinically safe answer.\n"
+            "- Refer to the guideline content in natural language (e.g. "
+            "\"The NICE type 2 diabetes guideline recommends...\"), "
+            "but do not fabricate section numbers.\n"
+        )
+
+        return [
+            {"role": "system", "content": system_msg},
+            {"role": "user", "content": user_msg},
+        ]
+
+    def answer(self, question: str) -> Dict[str, Any]:
+        """
+        Run a full RAG call:
+        - Retrieve top-k chunks.
+        - Build a grounded prompt.
+        - Call the LLM.
+        - Return answer + sources + simple timing metrics.
+        """
+        start_time = time.perf_counter()
+
+        # Retrieve relevant chunks
+        docs = self.retriever.retrieve(question, k=self.k)
+
+        retrieval_done = time.perf_counter()
+
+        contexts = [d.page_content for d in docs]
+        messages = self._build_prompt(question, contexts)
+
+        # Call the LLM
+        response = self.llm.invoke(messages)
+
+        end_time = time.perf_counter()
+
+        answer_text = response.content if hasattr(response, "content") else str(response)
+
+        sources = []
+        for d in docs:
+            meta = d.metadata or {}
+            sources.append(
+                {
+                    "doc_id": meta.get("doc_id"),
+                    "topic": meta.get("topic"),
+                    "source": meta.get("source"),
+                    "page_number": meta.get("page_number"),
+                    "chunk_index": meta.get("chunk_index"),
+                }
+            )
+
+        return {
+            "question": question,
+            "answer": answer_text,
+            "sources": sources,
+            "timing": {
+                "total_seconds": end_time - start_time,
+                "retrieval_seconds": retrieval_done - start_time,
+                "generation_seconds": end_time - retrieval_done,
+            },
+        }
+```
+
+For quick manual testing, I added `scripts/run_rag_cli.py`:
+
+```python
+from src.pipeline.rag_pipeline import ClinicalRAGPipeline
+
+
+def main():
+    pipeline = ClinicalRAGPipeline(k=3)
+
+    queries = [
+        "What HbA1c target is recommended for most adults with type 2 diabetes?",
+        "How should cardiovascular risk be assessed and managed in adults?",
+        "What are the general principles of infection prevention and control?",
+        "Briefly explain the purpose of Good Clinical Practice (GCP).",
+    ]
+
+    for q in queries:
+        print("\n" + "=" * 80)
+        print(f"QUESTION: {q}")
+        print("=" * 80)
+
+        result = pipeline.answer(q)
+
+        print("\nANSWER:")
+        print(result["answer"])
+        print("\nSOURCES:")
+
+        for i, src in enumerate(result["sources"], start=1):
+            print(
+                f"[{i}] doc_id={src['doc_id']} "
+                f"topic={src['topic']} "
+                f"source={src['source']} "
+                f"page={src['page_number']} "
+                f"chunk_index={src['chunk_index']}"
+            )
+
+        t = result["timing"]
+        print(
+            f"\nTIMING: total={t['total_seconds']:.2f}s "
+            f"(retrieval={t['retrieval_seconds']:.2f}s, "
+            f"generation={t['generation_seconds']:.2f}s)"
+        )
+
+
+if __name__ == "__main__":
+    main()
+```
+
+Command I ran:
+
+```bash
+python -m scripts.run_rag_cli
+```
+
+This gives me a simple end-to-end RAG experience in the terminal: question →
+retrieval → grounded answer → sources → timing.
+
+The Warning: model not found. Using cl100k_base encoding. line comes from the tokenizer library when using text-embedding-3-small. It falls back to cl100k_base which is correct for this model family. The embeddings, FAISS index, retrieval and RAG answers all work as expected
+
+![RAG CLI run – Phase 3 Step 3.1](docs/images/phase3-step3-1-rag-cli-run.png)
+
+![RAG CLI run – Phase 3 Step 3.1](docs/images/phase3-step3-1-rag-cli-run_a.png)
+
+
+
+### Step 3.2 – Basic Guardrails (Scope Check + Disclaimer)
+
+To avoid accidentally answering non-clinical questions or going beyond the scope
+of the loaded guidelines, I added simple guardrails to the `ClinicalRAGPipeline`:
+
+- A keyword-based scope check that rejects clearly out-of-scope questions
+  (for example, football scores, general trivia).
+- A requirement that every answer includes a short disclaimer stating that it
+  does not replace clinical judgment or local policies.
+
+Updated `src/pipeline/rag_pipeline.py` (key parts):
+
+```python
+class ClinicalRAGPipeline:
+    """
+    Simple clinical RAG pipeline for guidelines.
+
+    - Uses GuidelineRetriever (FAISS + OpenAI embeddings) to get top-k chunks.
+    - Uses an OpenAI chat model to generate an answer grounded in those chunks.
+    - Applies basic guardrails:
+      * Rejects clearly out-of-scope questions (non-clinical / non-guideline).
+      * Always reminds that answers do not replace clinical judgment.
+    """
+
+    def __init__(self, k: int = 3):
+        ...
+        self.retriever = GuidelineRetriever()
+
+        # Very simple scope keywords – enough to catch obviously out-of-scope queries.
+        self.scope_keywords = [
+            "diabetes",
+            "type 2",
+            "type2",
+            "hbA1c",
+            "hba1c",
+            "cardiovascular",
+            "cvd",
+            "lipid",
+            "cholesterol",
+            "statin",
+            "infection",
+            "infection prevention",
+            "infection control",
+            "ipc",
+            "hand hygiene",
+            "clinical trial",
+            "trial",
+            "good clinical practice",
+            "gcp",
+            "protocol",
+        ]
+
+    def _in_scope(self, question: str) -> bool:
+        q_lower = question.lower()
+        return any(kw in q_lower for kw in self.scope_keywords)
+
+    def answer(self, question: str) -> Dict[str, Any]:
+        # Basic scope guardrail
+        if not self._in_scope(question):
+            msg = (
+                "This assistant is limited to questions about the loaded clinical "
+                "guidelines: NICE type 2 diabetes (NG28), cardiovascular risk and "
+                "lipids (NG238), the NHS infection prevention and control manual, "
+                "and ICH E6(R2) Good Clinical Practice.\n\n"
+                "Your question appears to be outside this scope, so I cannot answer "
+                "it safely based on these documents."
+            )
+            return {
+                "question": question,
+                "answer": msg,
+                "sources": [],
+                "timing": {
+                    "total_seconds": 0.0,
+                    "retrieval_seconds": 0.0,
+                    "generation_seconds": 0.0,
+                },
+            }
+
+        ...
+        response = self.llm.invoke(messages)
+        ...
+        answer_text = response.content if hasattr(response, "content") else str(response)
+
+        # Add a simple disclaimer if the model somehow omitted it
+        disclaimer = (
+            "\n\nNote: This answer is based on the loaded guidelines and does not "
+            "replace clinical judgment or local policies."
+        )
+        if disclaimer.strip() not in answer_text:
+            answer_text = answer_text.strip() + disclaimer
+        ...
+```
+
+I also updated `scripts/run_rag_cli.py` to include an out-of-scope question to
+exercise the guardrail:
+
+```python
+queries = [
+    "What HbA1c target is recommended for most adults with type 2 diabetes?",
+    "How should cardiovascular risk be assessed and managed in adults?",
+    "What are the general principles of infection prevention and control?",
+    "Briefly explain the purpose of Good Clinical Practice (GCP).",
+    # Deliberately out-of-scope question to exercise guardrails:
+    "Who won the FIFA World Cup in 2022?",
+]
+```
+
+Command I ran:
+
+```bash
+python -m scripts.run_rag_cli
+```
+
+For the football query, the pipeline now returns a clear “out of scope”
+message, no sources and zero timing, demonstrating that it will not attempt to
+hallucinate answers for non-guideline questions.
+
+![Guardrails CLI run – Phase 3 Step 3.2](docs/images/phase3-step3-2-guardrails-cli.png)
+
+![Guardrails CLI run – Phase 3 Step 3.2](docs/images/phase3-step3-2-guardrails-cli_a.png)
+
