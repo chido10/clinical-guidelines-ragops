@@ -1654,3 +1654,105 @@ for the quality and grounding of my clinical RAG pipeline.
 
 ![RAGAS evaluation CLI run – Phase 4 Step 4.3](docs/images/phase4-step4-3-ragas-eval-cli.png)
 
+
+### Phase 4 – Summary
+
+By the end of Phase 4 I have:
+
+- Installed RAGAS and its core dependencies (`ragas`, `datasets`, `evaluate`) and
+  documented them in `requirements.txt`.
+- Created a seed evaluation dataset at
+  `data/eval/clinical_rag_eval_seed.jsonl` with 8 questions and reference
+  answers covering:
+  - Type 2 diabetes (NICE NG28)
+  - Cardiovascular risk and lipids (NICE NG238)
+  - Infection prevention and control (NHS NIPCM)
+  - Good Clinical Practice (ICH E6[R2])
+- Added a small `src/eval` package with:
+  - `load_eval_dataset()` to load the JSONL file into a Hugging Face Dataset.
+  - `build_ragas_dataset()` to run my `ClinicalRAGPipeline` over each question
+    and build a RAGAS-compatible dataset with `question`, `answer`,
+    `contexts` and `ground_truth`.
+  - `run_ragas_evaluation()` to compute RAGAS metrics using the same OpenAI
+    model and embeddings as the main RAG pipeline.
+- Added CLI helpers:
+  - `scripts/inspect_eval_dataset.py` for a quick sanity check of the eval
+    dataset.
+  - `scripts/run_ragas_eval.py` to run end-to-end evaluation from the terminal.
+
+For the seed run, I computed three core RAGAS metrics:
+
+- **answer_relevancy** – how well the model’s answer actually addresses the
+  question being asked (high score = answer is on-topic and focused).
+- **faithfulness** – how well the answer is supported by the retrieved
+  contexts, i.e. how much it avoids hallucinating beyond what is in the
+  evidence.
+- **context_precision** – how much of the retrieved context is genuinely useful
+  for answering the question (high score = less irrelevant “noise” in the
+  retrieved chunks).
+
+Running:
+
+```bash
+python -m scripts.run_ragas_eval
+```
+
+produces a small metrics summary (answer_relevancy, faithfulness and
+context_precision) over the 8 seeded questions, giving me an initial baseline
+for the quality and grounding of my clinical RAG pipeline.
+
+![Clean git status – Phase 4 Step 4.4](docs/images/phase4-step4-4-phase4-clean-git-status.png)
+
+
+## Phase 5 – UI Layer (Streamlit App)
+
+### Step 5.1 – Basic Streamlit UI for ClinicalRAGPipeline
+
+To make the clinical RAG pipeline easier to demo, I added a simple Streamlit web
+UI that wraps `ClinicalRAGPipeline` and exposes it as an interactive assistant.
+
+I installed Streamlit via `requirements.txt`:
+
+```text
+streamlit
+```
+
+and then:
+
+```bash
+pip install -r requirements.txt
+```
+
+I created an `app` folder at the project root and added
+`app/clinical_assistant_app.py`. Because the app file lives in `app/` and my
+Python package lives in `src/`, I made sure the project root is added to
+`sys.path` inside the Streamlit app so that:
+
+```python
+from src.pipeline.rag_pipeline import ClinicalRAGPipeline
+```
+
+works correctly when Streamlit runs the script.
+
+The app:
+
+- Instantiates a single `ClinicalRAGPipeline` (cached via `st.cache_resource`).
+- Lets me type a clinical question into a text area.
+- Exposes a slider to control how many context chunks (`k`) are used.
+- Displays the model’s answer, the retrieved sources and basic timing metrics.
+- Shows a reminder that the tool does not replace clinical judgment or local
+  policies.
+
+Command I run to launch the app:
+
+```bash
+streamlit run app/clinical_assistant_app.py
+```
+
+This opens a local browser UI where I can ask questions about the loaded
+guidelines (NICE NG28, NICE NG238, NHS NIPCM and ICH E6[R2]) and see how the
+RAG pipeline retrieves context and generates grounded answers.
+
+![Streamlit basic UI – Phase 5 Step 5.1](docs/images/phase5-step5-1-streamlit-basic-run.png)
+
+![Streamlit basic UI – Phase 5 Step 5.1](docs/images/phase5-step5-1-streamlit-basic-ui.png)

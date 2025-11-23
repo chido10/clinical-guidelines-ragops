@@ -30,3 +30,5 @@ ragas
 datasets
 evaluate
 
+#UI
+streamlit
