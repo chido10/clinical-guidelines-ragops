@@ -24,3 +24,9 @@ numpy==1.26.3
 pytest==7.4.3
 
 requests==2.31.0
+
+#Evaluation
+ragas
+datasets
+evaluate
+

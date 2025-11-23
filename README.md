@@ -1369,3 +1369,288 @@ hallucinate answers for non-guideline questions.
 
 ![Guardrails CLI run – Phase 3 Step 3.2](docs/images/phase3-step3-2-guardrails-cli_a.png)
 
+### Phase 3 – Summary
+
+By the end of Phase 3 I have:
+
+- Wrapped the FAISS-based retrieval into a reusable `GuidelineRetriever` helper
+  (`src/pipeline/retriever.py`) and manually tested it using
+  `tests/manual_test_retriever.py`.
+- Built an end-to-end `ClinicalRAGPipeline` in `src/pipeline/rag_pipeline.py`
+  that:
+  - Uses the FAISS index and OpenAI embeddings to retrieve relevant chunks.
+  - Constructs a grounded chat-style prompt combining the question and the
+    retrieved context.
+  - Calls an OpenAI chat model (via `ChatOpenAI`) to generate concise,
+    clinically oriented answers.
+  - Returns answer text, source metadata (doc_id, topic, source, page, chunk
+    index) and simple timing metrics for observability.
+- Added a CLI script `scripts/run_rag_cli.py` to exercise the full pipeline from
+  the terminal with a small set of representative clinical questions (diabetes,
+  CVD, infection prevention and control, and GCP).
+- Implemented basic guardrails in the RAG pipeline:
+  - A simple keyword-based in-scope check to avoid answering obviously
+    non-clinical questions.
+  - A consistent disclaimer to remind users that responses do not replace
+    clinical judgment or local organisational policies.
+- Documented the pipeline and guardrails in the README with screenshots showing
+ :
+  - End-to-end RAG answers with sources and timing.
+  - Guardrail behaviour for a deliberately out-of-scope query.
+
+![Clean git status – Phase 3 Step 3.3](docs/images/phase3-step3-3-phase3-clean-git-status.png)
+
+
+## Phase 4 – RAG Evaluation
+
+### Step 4.1 – Install RAGAS and Evaluation Dependencies
+
+For Phase 4 I am going to evaluate the quality of my RAG pipeline using RAGAS
+metrics (for example, context precision and faithfulness). To prepare for this, I
+added the core evaluation libraries to `requirements.txt` and installed them in
+my virtual environment.
+
+Packages added to `requirements.txt`:
+
+```text
+ragas
+datasets
+evaluate
+```
+
+I then ran:
+
+```bash
+pip install -r requirements.txt
+```
+
+This installed RAGAS and the supporting libraries so that I can later build an
+evaluation dataset (questions, answers and contexts) and run RAGAS metrics over
+the outputs of my `ClinicalRAGPipeline`.
+
+![RAGAS + eval dependencies install – Phase 4 Step 4.1](docs/images/phase4-step4-1-ragas-install.png)
+
+
+### Step 4.2 – Create Evaluation Dataset and Loader
+
+To prepare for RAGAS-based evaluation, I created a small seed evaluation dataset
+and a loader that turns it into a Hugging Face Dataset.
+
+The dataset is stored as JSONL at:
+
+- `data/eval/clinical_rag_eval_seed.jsonl`
+
+Each line is a JSON object with:
+
+- `id` – a stable identifier for the question.
+- `question` – the user question to evaluate.
+- `reference_answer` – a short reference answer based on the guideline.
+- `topic` – high-level area (for example, diabetes, cvd, infection_control, gcp).
+- `doc_id` – the source guideline identifier (for example, nice_ng28, ich_e6r2).
+
+I added an `eval` package under `src` with a dataset loader:
+
+`src/eval/dataset.py`:
+
+```python
+from pathlib import Path
+import json
+from typing import List, Dict
+
+from datasets import Dataset
+
+
+def load_eval_dataset(path: str = "data/eval/clinical_rag_eval_seed.jsonl") -> Dataset:
+    """
+    Load the clinical RAG evaluation dataset from a JSONL file into a
+    Hugging Face Dataset.
+
+    Each line in the JSONL file is a dict with keys:
+    - id
+    - question
+    - reference_answer
+    - topic
+    - doc_id
+    """
+    p = Path(path)
+    if not p.exists():
+        raise FileNotFoundError(
+            f"{p} not found. Make sure you've created the eval file for Phase 4 Step 4.2."
+        )
+
+    records: List[Dict] = []
+    with p.open("r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            records.append(json.loads(line))
+
+    if not records:
+        raise ValueError(f"{p} is empty – add at least one evaluation example.")
+
+    return Dataset.from_list(records)
+```
+
+For a quick sanity check I added `scripts/inspect_eval_dataset.py`:
+
+```python
+from src.eval.dataset import load_eval_dataset
+
+
+def main():
+    ds = load_eval_dataset()
+
+    print("Loaded evaluation dataset:")
+    print(ds)
+
+    print("\nFirst 3 rows:")
+    n = min(3, len(ds))
+    for i in range(n):
+        row = ds[i]
+        print(f"\nRow {i}:")
+        print(row)
+
+
+if __name__ == "__main__":
+    main()
+```
+
+Command I ran:
+
+```bash
+python -m scripts.inspect_eval_dataset
+```
+
+This confirms that the evaluation examples load correctly into a Dataset object
+and are ready to be used in later steps when wiring up RAGAS metrics.
+
+![Eval dataset inspect – Phase 4 Step 4.2](docs/images/phase4-step4-2-eval-dataset-inspect.png)
+
+
+
+### Step 4.3 – Connect ClinicalRAGPipeline to RAGAS and Run First Evaluation
+
+With a seed evaluation dataset in place, I wired my `ClinicalRAGPipeline` into
+RAGAS so that I can score the quality of generated answers against reference
+answers and retrieved contexts.
+
+I added `src/eval/ragas_eval.py` with two main helpers:
+
+- `build_ragas_dataset(...)` – runs the pipeline over each evaluation question,
+  collects the model answer and the retrieved contexts, and builds a
+  RAGAS-compatible Dataset with the columns:
+  - `question`
+  - `answer`
+  - `contexts`
+  - `ground_truth`
+- `run_ragas_evaluation(...)` – calls `ragas.evaluate` with a small set of core
+  metrics (answer relevance, faithfulness, context precision) using the same
+  OpenAI chat model and embeddings as the main RAG pipeline.
+
+`src/eval/ragas_eval.py` (key structure):
+
+```python
+from datasets import Dataset
+from ragas import evaluate
+from ragas.metrics import answer_relevancy, faithfulness, context_precision
+from langchain_openai import ChatOpenAI, OpenAIEmbeddings
+
+from src.eval.dataset import load_eval_dataset
+from src.pipeline.rag_pipeline import ClinicalRAGPipeline
+from src.pipeline.retriever import GuidelineRetriever
+import os
+
+
+def build_ragas_dataset(
+    eval_ds: Dataset,
+    pipeline: ClinicalRAGPipeline,
+    retriever: GuidelineRetriever | None = None,
+    k: int | None = None,
+) -> Dataset:
+    ...
+    for row in eval_ds:
+        q = row["question"]
+        gt = row["reference_answer"]
+
+        result = pipeline.answer(q)
+        answer_text = result["answer"]
+
+        docs = retriever.retrieve(q, k=k)
+        contexts = [d.page_content for d in docs]
+
+        ...
+    ragas_ds = Dataset.from_dict(
+        {
+            "question": questions,
+            "answer": answers,
+            "contexts": contexts_list,
+            "ground_truth": ground_truths,
+        }
+    )
+    return ragas_ds
+
+
+def run_ragas_evaluation(
+    ragas_ds: Dataset,
+):
+    model_name = os.getenv("OPENAI_MODEL_NAME")
+    emb_model_name = os.getenv("OPENAI_EMBEDDING_MODEL")
+    llm = ChatOpenAI(model=model_name, temperature=0.0)
+    embeddings = OpenAIEmbeddings(model=emb_model_name)
+
+    result = evaluate(
+        ragas_ds,
+        metrics=[answer_relevancy, faithfulness, context_precision],
+        llm=llm,
+        embeddings=embeddings,
+    )
+    return result
+```
+
+For convenience I also added a CLI wrapper:
+
+`scripts/run_ragas_eval.py`:
+
+```python
+from src.eval.dataset import load_eval_dataset
+from src.eval.ragas_eval import build_ragas_dataset, run_ragas_evaluation
+from src.pipeline.rag_pipeline import ClinicalRAGPipeline
+
+
+def main():
+    print("Loading evaluation dataset...")
+    eval_ds = load_eval_dataset()
+    print(eval_ds)
+
+    print("\nInitialising ClinicalRAGPipeline...")
+    pipeline = ClinicalRAGPipeline(k=3)
+
+    print("\nBuilding RAGAS dataset (questions, answers, contexts, ground_truth)...")
+    ragas_ds = build_ragas_dataset(eval_ds, pipeline)
+    print(ragas_ds)
+
+    print("\nRunning RAGAS evaluation (answer_relevance, faithfulness, context_precision)...")
+    result = run_ragas_evaluation(ragas_ds)
+
+    print("\nRAGAS evaluation results:")
+    for metric_name, value in result.items():
+        print(f"  {metric_name}: {value}")
+
+
+if __name__ == "__main__":
+    main()
+```
+
+Command I ran:
+
+```bash
+python -m scripts.run_ragas_eval
+```
+
+This produces a small metrics summary (answer_relevance, faithfulness and
+context_precision) over the seed evaluation set, giving me an initial baseline
+for the quality and grounding of my clinical RAG pipeline.
+
+![RAGAS evaluation CLI run – Phase 4 Step 4.3](docs/images/phase4-step4-3-ragas-eval-cli.png)
+
