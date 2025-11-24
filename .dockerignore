@@ -1,0 +1,34 @@
+# Clinical Guidelines RAGOps – .dockerignore
+# Purpose: keep Docker image small and avoid copying local/dev artefacts
+
+# Python virtual environment
+venv/
+.env
+
+# Python cache
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+
+# Git & editor
+.git/
+.gitignore
+.vscode/
+.idea/
+
+# Local data – in a real deployment, we might mount or rebuild this
+data/raw/
+data/processed/
+
+# Tests, notebooks, and local-only assets are not needed in the runtime image
+tests/
+notebooks/
+
+# Docs screenshots (can be excluded for a smaller image; kept out by default)
+docs/images/
+
+# Misc
+*.log
+*.tmp
+*.DS_Store
