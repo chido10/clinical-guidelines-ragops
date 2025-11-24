@@ -1756,3 +1756,143 @@ RAG pipeline retrieves context and generates grounded answers.
 ![Streamlit basic UI – Phase 5 Step 5.1](docs/images/phase5-step5-1-streamlit-basic-run.png)
 
 ![Streamlit basic UI – Phase 5 Step 5.1](docs/images/phase5-step5-1-streamlit-basic-ui.png)
+
+### Step 5.2 – Phase 5 Checkpoint and Commit
+
+After getting the Streamlit UI working end-to-end, I created a clean checkpoint
+for Phase 5 by committing all related changes.
+
+Files included in this commit:
+
+- `requirements.txt` – added `streamlit` as a dependency.
+- `app/clinical_assistant_app.py` – the basic Streamlit UI that wraps
+  `ClinicalRAGPipeline`.
+- `README.md` – documentation for Phase 5 Step 5.1.
+- `docs/images/phase5-step5-1-streamlit-install.png` – screenshot of the
+  Streamlit install.
+- `docs/images/phase5-step5-1-streamlit-basic-ui.png` – screenshot of the
+  running UI.
+
+Git commands I ran:
+
+```bash
+git add .
+git commit -m "feat: add basic Streamlit UI for clinical RAG assistant"
+git status
+```
+
+This leaves the repository in a clean state with all Phase 5 UI work committed.
+
+![Clean git status – Phase 5 Step 5.2](docs/images/phase5-step5-2-phase5-clean-git-status.png)
+
+
+## Phase 6 – Observability & Monitoring
+
+### 6.1 – Langfuse monitoring for the CLI RAG pipeline
+
+In this step I added basic observability to the CLI RAG pipeline using the
+Langfuse Python SDK.
+
+#### 6.1.1 – Langfuse SDK alignment
+
+My initial attempt used imports that did not match the installed SDK version
+(e.g. `get_client`, `langfuse.decorators`). This caused import errors. The fix
+was to:
+
+- Upgrade Langfuse to a version that supports the modern SDK surface, and
+- Use the documented `Langfuse` class and `start_as_current_observation(...)`
+  rather than older helpers.
+
+![Phase 6.1 – Langfuse Updated](docs/images/langfuse_installed.png)
+
+#### 6.1.2 – Monitored CLI script
+
+I created a dedicated monitored CLI entry-point:
+
+```text
+scripts/run_monitored_rag_cli.py
+```
+
+This script:
+
+- Loads the existing FAISS index at `data/processed/faiss_index`.
+- Uses `text-embedding-3-small` for retrieval.
+- Uses an OpenAI chat model (default `gpt-4.1-mini`, overridable via
+  `OPENAI_MODEL` in `.env`).
+- Runs a test clinical question (HbA1c target for adults with type 2 diabetes).
+- Logs each question/answer pair to Langfuse using:
+
+```python
+from langfuse import Langfuse
+
+langfuse = Langfuse()
+
+with langfuse.start_as_current_observation(
+    as_type="generation",
+    name="clinical-rag-cli",
+    input={
+        "question": question,
+        "context_preview": context_text[:4000],
+        "num_retrieved_docs": len(docs),
+    },
+    output={
+        "answer": answer,
+        "timings": {
+            "retrieval": retrieval_time,
+            "generation": generation_time,
+            "total": total_time,
+        },
+    },
+):
+    pass
+```
+
+To load the FAISS vectorstore, the script reuses the same pattern as the other
+working utilities in this project:
+
+```python
+from langchain_community.vectorstores import FAISS
+from langchain_openai import OpenAIEmbeddings
+
+def load_vectorstore():
+    embeddings = OpenAIEmbeddings(model=EMBEDDING_MODEL)
+    vectorstore = FAISS.load_local(
+        str(INDEX_PATH),
+        embeddings,
+    )
+    return vectorstore
+```
+
+This avoids passing any extra keyword arguments that are not supported by the
+installed `langchain_community` version.
+
+I run the monitored CLI from the project root like this:
+
+```bash
+python -m scripts.run_monitored_rag_cli
+```
+
+On a successful run I see:
+
+- The test question printed.
+- A clinically sensible answer grounded in the NICE guideline.
+- Source snippets with doc IDs and pages.
+- A timing line like:
+
+```text
+TIMING: total=4.20s (retrieval=0.70s, generation=3.50s)
+```
+
+#### 6.1.3 – Screenshots
+
+For documentation and portfolio evidence I captured:
+
+- **CLI output**
+
+  ![Phase 6.1 – Monitored CLI output](docs/images/phase6-step6-1-monitored-cli-output.png)
+
+- **Langfuse generation observation**
+
+  ![Phase 6.1 – Langfuse generation](docs/images/phase6-step6-1-langfuse-generation_1.png)
+
+  ![Phase 6.1 – Langfuse generation](docs/images/phase6-step6-1-langfuse-generation_2.png)
