@@ -18,8 +18,12 @@ Thumbs.db
 # Logs
 *.log
 
-# Project data (not committed to repo)
+# Project data (default ignored, except FAISS index used by the demo)
 data/
+!data/processed/
+data/processed/*
+!data/processed/faiss_index/
+!data/processed/faiss_index/**
 
 # VS Code settings (optional)
 .vscode/
