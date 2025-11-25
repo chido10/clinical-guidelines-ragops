@@ -44,7 +44,7 @@ Starting from raw PDFs, the system:
 6. Exposes the system via a Streamlit UI
 7. Packages the UI in a Docker image
 
-The repo is deliberately structured and documented phase-by-phase so another engineer (or interviewer) can follow the build.
+The repo is deliberately structured and documented phase-by-phase so another engineer can follow the build.
 
 ## Key Features
 
